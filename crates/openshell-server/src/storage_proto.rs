@@ -262,13 +262,15 @@ mod tests {
     // JWT Bearer adds strategy 8 and profile fields 8 and 9. Public profiles
     // and durable refresh rows share the JwtBearerScopePlacement enum.
     // Provisioning-event imports add a public-only relay operation.
+    // Profile endpoints and credentials add skip_token_on_signed_urls. Both are
+    // new tags whose zero values keep injecting the token as before.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "37102329aa7047ff7591a9d7e4c00d726bafa54cd9a2a2fd7c2f92233b9232c4";
+        "4252aa63c439a3251a3facc3a4c5df884b3aa4ed72289e21535e8dd62690e6c4";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     // Fields 119 and 120 pin the JWT audience and scope placement at configuration.
     const DURABLE_SCHEMA_SHA256: &str =
-        "be48ee152fc0b48fcdf7696fe340a48b5078cd47ab90f546e3e1fd272cc47641";
+        "34018d0b739d07e7d44c6597dd16b56f09871aab074bf1e10125c6585b1ae5dc";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "8b97e8e6deadae118eb02155fc2c254e640acc2d38f769eeee4e062a6eabc7f6";
     // Encoded with the schema that omitted stable_placeholder. Keep these
