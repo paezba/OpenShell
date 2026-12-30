@@ -109,6 +109,7 @@ async fn import_provider(
     required_material.extend(extra_material);
     let credential = ProviderProfileCredential {
         token_grant_owners: Vec::new(),
+        skip_token_on_signed_urls: false,
         name: "access_token".to_string(),
         description: String::new(),
         env_vars: vec![KEY.to_string()],

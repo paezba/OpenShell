@@ -490,6 +490,7 @@ endpoints:
     request_body_credential_rewrite: false
     allow_uninspected_credentials: false
     allow_plaintext_credentials: false
+    skip_token_on_signed_urls: false
     persisted_queries: deny
     graphql_max_body_bytes: 65536
     rules:
@@ -868,6 +869,20 @@ REST, GraphQL, MCP and JSON-RPC inspection use the same credential preparation s
 On L4-only routes, the supervisor selects credentials by host, port and path without L7 owner admission. It requires upstream TLS to replace a static credential placeholder or inject a token grant, including inside CONNECT tunnels.
 
 To send those credentials over plaintext HTTP, set `allow_plaintext_credentials: true` on the L4-only endpoint. Anyone on the network path between the supervisor and the upstream can then read and reuse the credential, so use it only on a network you trust. Every provider-credentialed endpoint that matches the same host, port and binary must set it. When none is provider-credentialed, every matching endpoint must set it. The setting then covers every provider credential bound to that host, port and path, including one from another provider. A provider-credentialed L4-only endpoint also needs `allow_uninspected_credentials: true`. The setting has no effect on connections that use upstream TLS.
+
+Google Cloud Storage rejects a signed URL that also carries a bearer token. Set `skip_token_on_signed_urls: true` on a profile endpoint to send requests that are already signed without that endpoint's token grants:
+
+```yaml
+endpoints:
+  - host: "*.googleapis.com"
+    port: 443
+    protocol: rest
+    access: read-only
+    enforcement: enforce
+    skip_token_on_signed_urls: true
+```
+
+A request counts as signed when its query has a value for all of `X-Goog-Algorithm`, `X-Goog-Credential` and `X-Goog-Signature` (V4), or all of `GoogleAccessId`, `Expires` and `Signature` (V2). Other requests to the endpoint still receive the token. OpenShell does not verify the signature, and policy decisions do not change. The default is `false`. Sandbox policies do not accept this field.
 
 `token_grant_owner` is internal metadata identifying the policy endpoint authorized to grant a credential. The gateway derives it from the provider record and profile policy, or from the active global policy. The supervisor requires that authority to admit the request before acquiring the token. User-authored owner values are ignored.
 

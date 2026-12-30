@@ -181,6 +181,46 @@ async fn refreshed_profile_owners_do_not_match_the_previous_policy() {
 }
 
 #[tokio::test]
+async fn toggling_signed_url_skip_changes_the_provider_environment() {
+    let state = test_server_state().await;
+    let sandbox = provider_sandbox(&state).await;
+    let mut revisions = Vec::new();
+    let mut owners = Vec::new();
+    for enabled in [false, true, false] {
+        let mut updated = profile("owner-a", "/alpha/**");
+        updated.endpoints[0].skip_token_on_signed_urls = enabled;
+        store_profile(&state, updated).await;
+        let environment = load_sandbox_provider_environment(&state, &sandbox, true, true)
+            .await
+            .unwrap();
+        // The other provider's grants never pick up the setting.
+        assert_eq!(environment.dynamic_credentials.len(), 4);
+        for (key, credential) in &environment.dynamic_credentials {
+            assert_eq!(
+                credential.skip_token_on_signed_urls,
+                enabled && key.ends_with("\tteam-a:access_token"),
+                "{key}"
+            );
+        }
+        owners.push(
+            environment
+                .dynamic_credentials
+                .iter()
+                .find(|(key, _)| key.ends_with("\tteam-a:access_token"))
+                .unwrap()
+                .1
+                .token_grant_owners
+                .clone(),
+        );
+        revisions.push(environment.provider_env_revision);
+    }
+    assert_ne!(owners[0], owners[1]);
+    assert_eq!(owners[0], owners[2]);
+    assert_ne!(revisions[0], revisions[1]);
+    assert_ne!(revisions[1], revisions[2]);
+}
+
+#[tokio::test]
 async fn global_policy_replaces_grant_authorities_and_preserves_profile_destinations() {
     let state = test_server_state().await;
     let sandbox = provider_sandbox(&state).await;

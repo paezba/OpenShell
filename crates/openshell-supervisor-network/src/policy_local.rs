@@ -1371,6 +1371,7 @@ fn network_endpoint_from_json(
         request_body_credential_rewrite: false,
         allow_uninspected_credentials: false,
         allow_plaintext_credentials: false,
+        skip_token_on_signed_urls: false,
         provider_credentialed: false,
         advisor_proposed: false,
         // GraphQL persisted-query knobs and path scoping default empty —

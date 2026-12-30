@@ -2704,6 +2704,9 @@ message ProviderProfileCredential {
   // Gateway-managed refresh and token-grant credentials cannot opt in because
   // they require identity-bearing handles for authorization-epoch revocation.
   bool stable_placeholder = 12;
+  // Output-only copy of the originating endpoint's skip_token_on_signed_urls
+  // for resolved token grants. Profile-authored values are ignored.
+  bool skip_token_on_signed_urls = 13;
 }
 
 enum ProviderCredentialRefreshStrategy {

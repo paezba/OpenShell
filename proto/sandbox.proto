@@ -277,6 +277,10 @@ message NetworkEndpoint {
   // Defaults to false: the supervisor requires upstream TLS to deliver them.
   // This is a security-sensitive escape hatch and must be explicitly approved.
   bool allow_plaintext_credentials = 30;
+  // Provider profile endpoints only. Leaves a request that is already a
+  // pre-signed Google Cloud Storage URL (V2 or V4) without the provider's
+  // token grant. Never affects policy decisions.
+  bool skip_token_on_signed_urls = 31;
 }
 
 // MCP options are grouped so MCP-specific policy can grow without adding more

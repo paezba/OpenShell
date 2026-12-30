@@ -1329,6 +1329,7 @@ fn compile_static_credential_bindings(
             || metadata.token_grant.is_some()
             || metadata.refresh.is_some()
             || !metadata.token_grant_owners.is_empty()
+            || metadata.skip_token_on_signed_urls
         {
             return Err(binding_error(
                 "static credential placement metadata does not match delivered credentials",
@@ -2080,7 +2081,7 @@ mod tests {
 
     #[test]
     fn malformed_static_metadata_revokes_static_material_and_preserves_real_grants() {
-        for malformed in 0..11 {
+        for malformed in 0..12 {
             let state = ProviderCredentialState::from_bound_environment(
                 7,
                 HashMap::from([("API_KEY".into(), "synthetic".into())]),
@@ -2117,6 +2118,7 @@ mod tests {
                     value.query_param = "api?key".into();
                 }
                 10 => value.auth_style.clear(),
+                11 => value.skip_token_on_signed_urls = true,
                 _ => unreachable!(),
             }
             metadata.insert(

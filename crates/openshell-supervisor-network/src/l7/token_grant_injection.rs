@@ -5,6 +5,8 @@
 
 #[cfg(test)]
 mod multiple_grants;
+#[cfg(test)]
+mod signed_urls;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -184,18 +186,17 @@ pub async fn inject_for_selectors_correlated(
     observation_context: Option<&EndpointObservationContext>,
     correlation: Option<&RequestCorrelation>,
 ) -> Result<(L7Request, InjectedHeaders), TokenGrantInjectionError> {
-    let selected =
-        select_scoped(snapshot, ctx, request_path(&req.target), None).and_then(|grants| {
-            if !ctx.delivers_credentials()
-                && let Some((key, _)) = grants.first()
-            {
-                return Err(TokenGrantInjectionError::for_binding(
-                    injection_configuration_failure(),
-                    key,
-                ));
-            }
-            Ok(grants)
-        });
+    let selected = select_scoped(snapshot, ctx, &req, None).and_then(|grants| {
+        if !ctx.delivers_credentials()
+            && let Some((key, _)) = grants.first()
+        {
+            return Err(TokenGrantInjectionError::for_binding(
+                injection_configuration_failure(),
+                key,
+            ));
+        }
+        Ok(grants)
+    });
     inject_or_report(
         req,
         ctx,
@@ -262,7 +263,7 @@ pub(super) async fn inject_for_admitted_owners_correlated(
             key,
         ))
     } else {
-        select_scoped(snapshot, ctx, request_path, Some(admitted_owners)).and_then(|grants| {
+        select_scoped(snapshot, ctx, &req, Some(admitted_owners)).and_then(|grants| {
             if !ctx.delivers_credentials()
                 && let Some((key, _)) = grants.first()
             {
@@ -288,19 +289,44 @@ pub(super) async fn inject_for_admitted_owners_correlated(
 fn select_scoped(
     snapshot: &ProviderCredentialSnapshot,
     ctx: &L7EvalContext,
-    request_path: &str,
+    req: &L7Request,
     admitted_owners: Option<&HashSet<String>>,
 ) -> Result<Vec<(String, ProviderProfileCredential)>, TokenGrantInjectionError> {
     let candidates = token_grant_candidates(
         &snapshot.dynamic_credentials,
         ctx,
-        request_path,
+        request_path(&req.target),
         admitted_owners,
     )?;
+    let signed = is_signed_url(&req.query_params);
+    // Drop grants only after selection, so a broader binding cannot supply its
+    // token in place of the skipped one.
     Ok(select_token_grants(candidates)?
         .into_iter()
+        .filter(|(_, credential)| !(signed && credential.skip_token_on_signed_urls))
         .map(|(key, credential)| (snapshot.scoped_key(&key), credential))
         .collect())
+}
+
+/// Query parameters that together mark a Google Cloud Storage signed URL.
+const SIGNED_URL_PARAMS: [[&str; 3]; 2] = [
+    // V4
+    ["X-Goog-Algorithm", "X-Goog-Credential", "X-Goog-Signature"],
+    // V2
+    ["GoogleAccessId", "Expires", "Signature"],
+];
+
+/// Whether the decoded query has a value for every parameter of one signing
+/// version. The signature itself is not verified: a workload that fakes these
+/// parameters only loses its own token.
+fn is_signed_url(query_params: &HashMap<String, Vec<String>>) -> bool {
+    SIGNED_URL_PARAMS.iter().any(|names| {
+        names.iter().all(|name| {
+            query_params
+                .get(*name)
+                .is_some_and(|values| values.iter().any(|value| !value.is_empty()))
+        })
+    })
 }
 
 /// Inject the selected grants, or record why the request was refused.
@@ -540,12 +566,18 @@ fn select_token_grants(
         let header = token_grant_header_name(&credential)
             .map_err(|_| refused())?
             .to_ascii_lowercase();
-        if let Some((selected_score, selected_key, _)) = selected.get(&header) {
+        if let Some((selected_score, selected_key, selected_credential)) = selected.get_mut(&header)
+        {
             // Equal-specificity selectors of the same credential can overlap. A
             // different credential cannot win a tie for the same protected header.
             let selected_identity = credential_identity(selected_key);
-            if score == *selected_score && Some(identity) != selected_identity {
-                return Err(refused());
+            if score == *selected_score {
+                if Some(identity) != selected_identity {
+                    return Err(refused());
+                }
+                // Any tied endpoint can opt the credential out of signed URLs.
+                selected_credential.skip_token_on_signed_urls |=
+                    credential.skip_token_on_signed_urls;
             }
             continue;
         }

@@ -357,6 +357,7 @@ pub struct EndpointProfile {
     pub request_body_credential_rewrite: bool,
     pub allow_uninspected_credentials: bool,
     pub allow_plaintext_credentials: bool,
+    pub skip_token_on_signed_urls: bool,
     pub persisted_queries: String,
     pub graphql_persisted_queries: HashMap<String, GraphqlOperationProfile>,
     pub graphql_max_body_bytes: u32,
@@ -414,6 +415,8 @@ struct EndpointProfileSerde {
     allow_uninspected_credentials: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     allow_plaintext_credentials: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    skip_token_on_signed_urls: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     persisted_queries: String,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -1025,6 +1028,7 @@ impl ProviderTypeProfile {
                     path_template: credential.path_template.clone(),
                     token_grant: credential.token_grant.as_ref().map(token_grant_to_proto),
                     token_grant_owners: Vec::new(),
+                    skip_token_on_signed_urls: false,
                 })
                 .collect(),
             files: self
@@ -1698,6 +1702,7 @@ fn endpoint_to_proto(endpoint: &EndpointProfile) -> NetworkEndpoint {
         request_body_credential_rewrite: endpoint.request_body_credential_rewrite,
         allow_uninspected_credentials: endpoint.allow_uninspected_credentials,
         allow_plaintext_credentials: endpoint.allow_plaintext_credentials,
+        skip_token_on_signed_urls: endpoint.skip_token_on_signed_urls,
         provider_credentialed: false,
         token_grant_owner: String::new(),
         forward_request_id: false,
@@ -1758,6 +1763,7 @@ fn endpoint_from_proto(endpoint: &NetworkEndpoint) -> EndpointProfile {
         request_body_credential_rewrite: endpoint.request_body_credential_rewrite,
         allow_uninspected_credentials: endpoint.allow_uninspected_credentials,
         allow_plaintext_credentials: endpoint.allow_plaintext_credentials,
+        skip_token_on_signed_urls: endpoint.skip_token_on_signed_urls,
         persisted_queries: endpoint.persisted_queries.clone(),
         graphql_persisted_queries: endpoint
             .graphql_persisted_queries
@@ -3424,6 +3430,10 @@ fn additional_l7_profile_fields(endpoint: &EndpointProfile) -> Vec<&'static str>
         (
             "request_body_credential_rewrite",
             endpoint.request_body_credential_rewrite,
+        ),
+        (
+            "skip_token_on_signed_urls",
+            endpoint.skip_token_on_signed_urls,
         ),
         ("persisted_queries", !endpoint.persisted_queries.is_empty()),
         (
@@ -7500,6 +7510,31 @@ binaries:
     }
 
     #[test]
+    fn skip_token_on_signed_urls_round_trips_and_defaults_off() {
+        let profile = parse_profile_yaml(
+            r"
+id: signed-urls
+display_name: Signed URLs
+endpoints:
+  - host: storage.example.com
+    port: 443
+    skip_token_on_signed_urls: true
+  - host: api.example.com
+    port: 443
+",
+        )
+        .expect("profile should parse");
+        let proto = profile.to_proto();
+        assert!(proto.endpoints[0].skip_token_on_signed_urls);
+        assert!(!proto.endpoints[1].skip_token_on_signed_urls);
+
+        let yaml = profile_to_yaml(&ProviderTypeProfile::from_proto(&proto)).unwrap();
+        assert_eq!(yaml.matches("skip_token_on_signed_urls: true").count(), 1);
+        assert_eq!(yaml.matches("skip_token_on_signed_urls").count(), 1);
+        assert_eq!(parse_profile_yaml(&yaml).unwrap().to_proto(), proto);
+    }
+
+    #[test]
     fn validate_rejects_additional_l7_field_families_with_explicit_tcp() {
         let profile = parse_profile_yaml(
             r"
@@ -7521,6 +7556,7 @@ endpoints:
     allow_encoded_slash: true
     websocket_credential_rewrite: true
     request_body_credential_rewrite: true
+    skip_token_on_signed_urls: true
     persisted_queries: allow_registered
     graphql_persisted_queries:
       hash:
@@ -7554,6 +7590,7 @@ binaries:
             "allow_encoded_slash",
             "websocket_credential_rewrite",
             "request_body_credential_rewrite",
+            "skip_token_on_signed_urls",
             "persisted_queries",
             "graphql_persisted_queries",
             "graphql_max_body_bytes",

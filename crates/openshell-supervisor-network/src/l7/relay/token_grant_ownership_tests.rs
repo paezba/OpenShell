@@ -1161,6 +1161,36 @@ async fn enforced_denial_mints_nothing_and_forwards_no_bytes() {
 }
 
 #[tokio::test]
+async fn signed_url_skip_changes_the_token_but_not_the_policy_decision() {
+    const SIGNED: &str = "/a/item?GoogleAccessId=sa&Expires=1&Signature=s";
+    for skip in [true, false] {
+        let grants = [("/a/**", "a", "aud-a")];
+        let fixture = Fixture::new(&[route("a", "/a/**")], &grants, 1);
+        let mut dynamic = credentials(&grants);
+        for credential in dynamic.values_mut() {
+            credential.skip_token_on_signed_urls = skip;
+        }
+        fixture
+            .state
+            .install_environment(2, HashMap::new(), HashMap::new(), dynamic);
+        let mut connection = fixture.connect();
+        let allowed = connection.exchange("GET", SIGNED, true).await;
+        let denied = connection.exchange("POST", SIGNED, false).await;
+        let capture = connection.finish().await;
+        assert!(allowed.starts_with("HTTP/1.1 204"), "skip={skip}");
+        assert!(denied.starts_with("HTTP/1.1 403"), "skip={skip}");
+        assert_eq!(capture.requests.len(), 1, "skip={skip}");
+        if skip {
+            fixture.resolver.assert_calls(&[]);
+            // The workload's own header is left as sent.
+            assert!(capture.requests[0].contains("Authorization: Bearer stale-inert-value\r\n"));
+        } else {
+            assert_authorization(&capture.requests[0], "aud-a");
+        }
+    }
+}
+
+#[tokio::test]
 async fn audit_denial_does_not_authorize_a_grant() {
     let mut audit = route("a", "/a/**");
     audit.enforcement = "audit";

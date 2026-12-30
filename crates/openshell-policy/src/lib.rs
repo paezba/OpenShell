@@ -530,6 +530,8 @@ pub fn network_endpoint_to_proto(e: NetworkEndpointDef) -> Result<NetworkEndpoin
         forward_trace_context: e.forward_trace_context,
         allow_uninspected_credentials: e.allow_uninspected_credentials,
         allow_plaintext_credentials: e.allow_plaintext_credentials,
+        // Authored on provider profile endpoints, not in policy YAML.
+        skip_token_on_signed_urls: false,
         // Provider credential provenance is derived by the
         // gateway and cannot be authored in policy YAML.
         provider_credentialed: false,
@@ -2185,6 +2187,7 @@ fn endpoint_setting_rejected_fields(
         request_body_credential_rewrite,
         allow_uninspected_credentials,
         allow_plaintext_credentials,
+        skip_token_on_signed_urls,
         credential_signing,
         signing_service,
         signing_region,
@@ -2264,6 +2267,11 @@ fn endpoint_setting_rejected_fields(
         (
             "allow_plaintext_credentials",
             *allow_plaintext_credentials,
+            RejectedSettingField::Credential,
+        ),
+        (
+            "skip_token_on_signed_urls",
+            *skip_token_on_signed_urls,
             RejectedSettingField::Credential,
         ),
         (

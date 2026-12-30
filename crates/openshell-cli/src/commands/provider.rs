@@ -2898,6 +2898,11 @@ fn format_provider_profile_details(profile: &ProviderProfile) -> String {
             "    Allow plaintext credentials: {}",
             endpoint.allow_plaintext_credentials
         );
+        let _ = writeln!(
+            rendered,
+            "    Skip token on signed URLs: {}",
+            endpoint.skip_token_on_signed_urls
+        );
         let mcp = endpoint.mcp.as_ref();
         let is_mcp = endpoint.protocol.eq_ignore_ascii_case("mcp");
         let allow_all_known_mcp_methods =
@@ -3478,6 +3483,16 @@ binaries: [/usr/bin/curl]
         assert!(descriptions[0].contains("TLS: auto (default)\n"));
         assert!(descriptions[0].contains("Allow uninspected credentials: false\n"));
         assert!(descriptions[0].contains("Allow plaintext credentials: false\n"));
+        assert!(descriptions[0].contains("Skip token on signed URLs: false\n"));
+        let mut signed = profile;
+        signed.endpoints[0].skip_token_on_signed_urls = true;
+        assert_eq!(
+            format_provider_profile_details(&signed.to_proto()),
+            descriptions[0].replace(
+                "Skip token on signed URLs: false",
+                "Skip token on signed URLs: true"
+            )
+        );
         assert!(
             descriptions[2]
                 .contains("TLS: skip (raw tunnel; no L7 inspection or credential rewrite)\n")

@@ -24,7 +24,7 @@ use crate::storage_proto::{StoredProviderCredentialRefreshState, StoredProviderP
 use openshell_core::dynamic_credential_key::DynamicCredentialKey;
 use openshell_core::metadata::ObjectWorkspace;
 use openshell_core::proto::{
-    CredentialHandle, Provider, ProviderCredentialRefreshStrategy,
+    CredentialHandle, NetworkEndpoint, Provider, ProviderCredentialRefreshStrategy,
     ProviderCredentialTokenGrantAudienceOverride, ProviderCredentialTokenGrantType,
     ProviderProfile, ProviderProfileCredential, Sandbox, StaticCredentialBinding,
     StaticCredentialEndpointBinding,
@@ -1908,9 +1908,8 @@ fn insert_dynamic_credentials_for_profile(
             for &port in ports {
                 insert_dynamic_credentials_for_endpoint(
                     dynamic_creds,
-                    &endpoint.host,
+                    endpoint,
                     port,
-                    &endpoint.path,
                     provider_name,
                     credential,
                     owner,
@@ -1931,13 +1930,14 @@ fn endpoint_ports(port: u32, ports: &[u32]) -> Vec<u32> {
 
 fn insert_dynamic_credentials_for_endpoint(
     dynamic_creds: &mut HashMap<String, ProviderProfileCredential>,
-    endpoint_host: &str,
+    endpoint: &NetworkEndpoint,
     endpoint_port: u32,
-    endpoint_path: &str,
     provider_name: &str,
     credential: &ProviderProfileCredential,
     owner: &str,
 ) -> Result<(), Status> {
+    let endpoint_host = endpoint.host.as_str();
+    let endpoint_path = endpoint.path.as_str();
     let default_key = DynamicCredentialKey::new(
         endpoint_host,
         endpoint_port,
@@ -1950,7 +1950,7 @@ fn insert_dynamic_credentials_for_endpoint(
     .encode();
     dynamic_creds.insert(
         default_key,
-        resolved_dynamic_credential(credential, None, owner),
+        resolved_dynamic_credential(credential, None, endpoint, owner),
     );
 
     let Some(token_grant) = credential.token_grant.as_ref() else {
@@ -1988,7 +1988,7 @@ fn insert_dynamic_credentials_for_endpoint(
         }
         dynamic_creds.insert(
             override_key,
-            resolved_dynamic_credential(credential, Some(override_config), owner),
+            resolved_dynamic_credential(credential, Some(override_config), endpoint, owner),
         );
     }
     Ok(())
@@ -1997,11 +1997,13 @@ fn insert_dynamic_credentials_for_endpoint(
 fn resolved_dynamic_credential(
     credential: &ProviderProfileCredential,
     override_config: Option<&ProviderCredentialTokenGrantAudienceOverride>,
+    endpoint: &NetworkEndpoint,
     owner: &str,
 ) -> ProviderProfileCredential {
     let mut credential = credential.clone();
     // Authored profile metadata cannot nominate its own policy authority.
     credential.token_grant_owners = vec![owner.to_string()];
+    credential.skip_token_on_signed_urls = endpoint.skip_token_on_signed_urls;
     if let Some(token_grant) = credential.token_grant.as_mut() {
         if let Some(override_config) = override_config {
             if !override_config.audience.is_empty() {
@@ -7001,6 +7003,8 @@ pub(super) mod tests {
             refresh: None,
             path_template: String::new(),
             token_grant_owners: vec!["untrusted-profile-owner".to_string()],
+            // Only the endpoint may set this.
+            skip_token_on_signed_urls: true,
             token_grant: Some(ProviderCredentialTokenGrant {
                 grant_type: ProviderCredentialTokenGrantType::ClientCredentials as i32,
                 token_endpoint: "http://keycloak.default.svc.cluster.local/realms/openshell/protocol/openid-connect/token".to_string(),
@@ -7041,6 +7045,7 @@ pub(super) mod tests {
                 .map(|(host, _)| NetworkEndpoint {
                     host: (*host).to_string(),
                     port: 80,
+                    skip_token_on_signed_urls: host.starts_with("alpha"),
                     ..Default::default()
                 })
                 .collect(),
@@ -7069,6 +7074,7 @@ pub(super) mod tests {
             assert_eq!(credential.token_grant_owners.len(), 1);
             assert_ne!(credential.token_grant_owners[0], "untrusted-profile-owner");
             assert!(key.contains(&credential.token_grant_owners[0]));
+            assert_eq!(credential.skip_token_on_signed_urls, audience == "alpha");
             let grant = credential.token_grant.as_ref().unwrap();
             assert_eq!(grant.audience, audience);
             assert_eq!(grant.scopes, vec![audience.to_string()]);
@@ -8265,6 +8271,7 @@ pub(super) mod tests {
     fn refreshable_credential(name: &str, env_var: &str) -> ProviderProfileCredential {
         ProviderProfileCredential {
             token_grant_owners: Vec::new(),
+            skip_token_on_signed_urls: false,
             name: name.to_string(),
             description: String::new(),
             env_vars: vec![env_var.to_string()],
@@ -8338,6 +8345,7 @@ pub(super) mod tests {
     fn static_credential(name: &str, env_var: &str, required: bool) -> ProviderProfileCredential {
         ProviderProfileCredential {
             token_grant_owners: Vec::new(),
+            skip_token_on_signed_urls: false,
             name: name.to_string(),
             description: String::new(),
             env_vars: vec![env_var.to_string()],
@@ -8355,6 +8363,7 @@ pub(super) mod tests {
     fn token_grant_credential(name: &str) -> ProviderProfileCredential {
         ProviderProfileCredential {
             token_grant_owners: Vec::new(),
+            skip_token_on_signed_urls: false,
             name: name.to_string(),
             description: String::new(),
             env_vars: Vec::new(),
@@ -13874,6 +13883,7 @@ pub(super) mod tests {
                             description: String::new(),
                             env_vars: vec!["DELEGATED_ACCESS_TOKEN".to_string()],
                             token_grant_owners: Vec::new(),
+                            skip_token_on_signed_urls: false,
                             required: true,
                             stable_placeholder: false,
                             auth_style: "bearer".to_string(),
