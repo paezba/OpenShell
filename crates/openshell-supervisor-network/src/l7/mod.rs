@@ -225,13 +225,14 @@ impl EndpointObserver {
     /// Report a refused token grant as an unavailable credential with its cause.
     ///
     /// As with [`Self::observe_credential_failure`], an endpoint that does not
-    /// use provider credentials records nothing.
+    /// use provider credentials records nothing. Neither does a refusal that the
+    /// request caused: the credential itself is healthy.
     pub(crate) fn observe_token_grant_refusal(
         &self,
         refusal: &token_grant_injection::TokenGrantInjectionError,
         request_id: &str,
     ) {
-        if !self.uses_provider_credentials {
+        if !self.uses_provider_credentials || refusal.placeholder_in_skipped_header() {
             return;
         }
         self.observe_with_failure(

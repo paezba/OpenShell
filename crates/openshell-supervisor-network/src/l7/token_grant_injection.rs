@@ -19,6 +19,7 @@ use openshell_core::endpoint_failure::EndpointFailure;
 use openshell_core::endpoint_status::EndpointObservationContext;
 use openshell_core::proto::{ProviderCredentialTokenGrant, ProviderProfileCredential};
 use openshell_core::provider_credentials::{ProviderCredentialSnapshot, ProviderCredentialState};
+use openshell_core::secrets::header_value_contains_reserved_credential_marker;
 use openshell_core::token_grant_failure::{
     TokenGrantFailure, TokenGrantFailureKind, TokenGrantStage,
 };
@@ -76,18 +77,24 @@ impl InjectedHeaders {
 ///
 /// The credential is the `provider:credential` name pair of the selected
 /// binding, absent when the failure happened before a binding was selected.
-/// Display and Debug print only the fixed grant failure message, so callers
-/// can log this error without classifying it.
+/// Display and Debug print only a fixed message, so callers can log this error
+/// without classifying it.
 pub struct TokenGrantInjectionError {
     failure: TokenGrantFailure,
     credential: Option<String>,
+    placeholder_in_skipped_header: bool,
 }
+
+/// Fixed reason for [`TokenGrantInjectionError::placeholder_in_skipped_header`].
+const SKIPPED_HEADER_PLACEHOLDER: &str =
+    "the header of a skipped token contains a credential placeholder";
 
 impl TokenGrantInjectionError {
     fn new(failure: TokenGrantFailure) -> Self {
         Self {
             failure,
             credential: None,
+            placeholder_in_skipped_header: false,
         }
     }
 
@@ -95,7 +102,24 @@ impl TokenGrantInjectionError {
         Self {
             failure,
             credential: credential_identity(binding_key).map(str::to_string),
+            placeholder_in_skipped_header: false,
         }
+    }
+
+    /// Refuse a request that would place another credential in the header of a
+    /// grant skipped for a signed URL.
+    fn for_skipped_header(binding_key: &str) -> Self {
+        Self {
+            placeholder_in_skipped_header: true,
+            ..Self::for_binding(injection_configuration_failure(), binding_key)
+        }
+    }
+
+    /// Whether the request itself caused this refusal and no grant failed.
+    ///
+    /// Callers must not report such a refusal as a credential failure.
+    pub fn placeholder_in_skipped_header(&self) -> bool {
+        self.placeholder_in_skipped_header
     }
 
     /// Return the bounded classification for trusted status reporting.
@@ -117,13 +141,16 @@ impl TokenGrantInjectionError {
 
 impl fmt::Display for TokenGrantInjectionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.placeholder_in_skipped_header {
+            return formatter.write_str(SKIPPED_HEADER_PLACEHOLDER);
+        }
         fmt::Display::fmt(&self.failure, formatter)
     }
 }
 
 impl fmt::Debug for TokenGrantInjectionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.failure, formatter)
+        fmt::Display::fmt(self, formatter)
     }
 }
 
@@ -301,11 +328,44 @@ fn select_scoped(
     let signed = is_signed_url(&req.query_params);
     // Drop grants only after selection, so a broader binding cannot supply its
     // token in place of the skipped one.
-    Ok(select_token_grants(candidates)?
-        .into_iter()
-        .filter(|(_, credential)| !(signed && credential.skip_token_on_signed_urls))
-        .map(|(key, credential)| (snapshot.scoped_key(&key), credential))
-        .collect())
+    let mut selected = Vec::new();
+    for (key, credential) in select_token_grants(candidates)? {
+        if signed && credential.skip_token_on_signed_urls {
+            refuse_placeholder_in_skipped_header(&req.raw_header, &key, &credential)?;
+        } else {
+            selected.push((snapshot.scoped_key(&key), credential));
+        }
+    }
+    Ok(selected)
+}
+
+/// Refuse a request whose skipped grant leaves a credential placeholder in the
+/// header the grant would have replaced.
+///
+/// Placeholders are resolved after grants, so forwarding the request would let
+/// a workload that fakes the signing parameters choose another credential for
+/// that header.
+fn refuse_placeholder_in_skipped_header(
+    raw_header: &[u8],
+    binding_key: &str,
+    credential: &ProviderProfileCredential,
+) -> Result<(), TokenGrantInjectionError> {
+    let header_name = token_grant_header_name(credential)
+        .map_err(|failure| TokenGrantInjectionError::for_binding(failure, binding_key))?;
+    let refused = || TokenGrantInjectionError::for_skipped_header(binding_key);
+    let (header_block, _) = parse_header_block(raw_header).map_err(|_| refused())?;
+    let contains_placeholder = header_block
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .any(|(name, value)| {
+            name.trim().eq_ignore_ascii_case(header_name)
+                && header_value_contains_reserved_credential_marker(value)
+        });
+    if contains_placeholder {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 /// Query parameters that together mark a Google Cloud Storage signed URL.
@@ -318,7 +378,8 @@ const SIGNED_URL_PARAMS: [[&str; 3]; 2] = [
 
 /// Whether the decoded query has a value for every parameter of one signing
 /// version. The signature itself is not verified: a workload that fakes these
-/// parameters only loses its own token.
+/// parameters only loses its own token, because
+/// [`refuse_placeholder_in_skipped_header`] keeps it from choosing another.
 fn is_signed_url(query_params: &HashMap<String, Vec<String>>) -> bool {
     SIGNED_URL_PARAMS.iter().any(|names| {
         names.iter().all(|name| {
@@ -385,12 +446,20 @@ async fn inject_or_report(
         }
         Err(error) => Err(error),
     };
-    stage.finish(&CredentialPreparation::from_token_grant(
-        result
-            .as_ref()
-            .map(|_| ())
-            .map_err(TokenGrantInjectionError::failure),
-    ));
+    // The request caused this refusal, so the grant keeps its reported status.
+    let report_grant = !result
+        .as_ref()
+        .is_err_and(TokenGrantInjectionError::placeholder_in_skipped_header);
+    stage.finish(&if report_grant {
+        CredentialPreparation::from_token_grant(
+            result
+                .as_ref()
+                .map(|_| ())
+                .map_err(TokenGrantInjectionError::failure),
+        )
+    } else {
+        CredentialPreparation::Refused("credential_resolution_refused")
+    });
     if let Err(error) = &result {
         report_refused_grant(ctx, &method, &request_path, request_id, error, correlation);
     }
@@ -398,6 +467,7 @@ async fn inject_or_report(
         .endpoint_observation_tx
         .as_ref()
         .zip(observation_context)
+        .filter(|_| report_grant)
     {
         match &result {
             Err(error) => {
@@ -423,7 +493,7 @@ async fn inject_or_report(
     result
 }
 
-/// Record a refused grant.
+/// Record a request refused by a grant or by the header of a skipped grant.
 ///
 /// The OCSF event's shorthand form can reach the sandboxed agent through
 /// `policy.local` denials, so it names only the credential, the destination,
@@ -441,19 +511,37 @@ fn report_refused_grant(
         .credential
         .as_deref()
         .map_or_else(|| "a dynamic credential".to_string(), ocsf_message_field);
-    let failure = error.failure();
-    warn!(
-        host = %ctx.host,
-        port = ctx.port,
-        provider = %credential,
-        request_id = %request_id,
-        code = failure.code(),
-        stage = failure.stage().code(),
-        upstream_http_status = %failure
-            .upstream_status()
-            .map_or_else(|| "none".to_string(), |status| status.to_string()),
-        "Token grant failed"
-    );
+    let message = if error.placeholder_in_skipped_header() {
+        warn!(
+            host = %ctx.host,
+            port = ctx.port,
+            provider = %credential,
+            request_id = %request_id,
+            "Request refused: {SKIPPED_HEADER_PLACEHOLDER}"
+        );
+        format!(
+            "Request refused for {credential} to {}:{}: {SKIPPED_HEADER_PLACEHOLDER}",
+            ctx.host, ctx.port
+        )
+    } else {
+        let failure = error.failure();
+        warn!(
+            host = %ctx.host,
+            port = ctx.port,
+            provider = %credential,
+            request_id = %request_id,
+            code = failure.code(),
+            stage = failure.stage().code(),
+            upstream_http_status = %failure
+                .upstream_status()
+                .map_or_else(|| "none".to_string(), |status| status.to_string()),
+            "Token grant failed"
+        );
+        format!(
+            "Token grant failed for {credential} to {}:{}",
+            ctx.host, ctx.port
+        )
+    };
     crate::l7::correlation::emit_request_events(
         correlation,
         [HttpActivityBuilder::new(ocsf_ctx())
@@ -464,10 +552,7 @@ fn report_refused_grant(
             .status(StatusId::Failure)
             .http_request(HttpRequest::new(method, ctx.ocsf_url(request_path)))
             .dst_endpoint(Endpoint::from_domain(&ctx.host, ctx.port))
-            .message(format!(
-                "Token grant failed for {credential} to {}:{}",
-                ctx.host, ctx.port
-            ))
+            .message(message)
             .unmapped("request_id", request_id)
             .unmapped("http_event_kind", "token_grant")
             .build()],

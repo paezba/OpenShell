@@ -858,20 +858,17 @@ async fn native_protocol_grant_failures_close_before_upstream_bytes() {
     }
 }
 
-/// Refuse one request through the real inspected relay with a failing
-/// grant, and return the workload response with the status commands it caused.
-async fn refused_grant(
+/// Install endpoint status reporting and return the receiver of its commands.
+async fn observe_status(
+    fixture: &mut Fixture,
     protocol: &str,
     provider_credentialed: bool,
-) -> (
-    String,
-    Vec<openshell_core::endpoint_status::EndpointStatusCommand>,
-) {
+    provider_env_revision: u64,
+) -> openshell_core::endpoint_status::EndpointStatusReceiver {
     use openshell_core::endpoint_status::{
         EndpointConfigVersion, EndpointInventoryEntry, endpoint_status_channel,
     };
 
-    let mut fixture = native_protocol_fixture(protocol, false);
     for config in &mut fixture.configs {
         // The gateway derives these from policy; OPA fixtures carry none.
         config.endpoint_id = "endpoint:v1:native".into();
@@ -887,7 +884,7 @@ async fn refused_grant(
         .reset(
             EndpointConfigVersion {
                 policy_hash: "policy".into(),
-                provider_env_revision: 1,
+                provider_env_revision,
             },
             if protocol == "mcp" {
                 inventory
@@ -899,6 +896,20 @@ async fn refused_grant(
         .expect("install endpoint inventory");
     receiver.recv().await.expect("reset command");
     fixture.observation = Some(sender);
+    receiver
+}
+
+/// Refuse one request through the real inspected relay with a failing
+/// grant, and return the workload response with the status commands it caused.
+async fn refused_grant(
+    protocol: &str,
+    provider_credentialed: bool,
+) -> (
+    String,
+    Vec<openshell_core::endpoint_status::EndpointStatusCommand>,
+) {
+    let mut fixture = native_protocol_fixture(protocol, false);
+    let mut receiver = observe_status(&mut fixture, protocol, provider_credentialed, 1).await;
     fixture.resolver.fail_once.store(true, Ordering::SeqCst);
 
     let mut connection = fixture.connect();
@@ -1186,6 +1197,148 @@ async fn signed_url_skip_changes_the_token_but_not_the_policy_decision() {
             assert!(capture.requests[0].contains("Authorization: Bearer stale-inert-value\r\n"));
         } else {
             assert_authorization(&capture.requests[0], "aud-a");
+        }
+    }
+}
+
+/// A placeholder in the header of a skipped token must not resolve to a static
+/// credential: without the skip, the grant always replaces that header.
+#[tokio::test]
+async fn signed_url_skip_refuses_a_static_placeholder_in_the_token_header() {
+    use super::correlation_dispatch_tests::capture_request_spans;
+    use crate::test_support::request_tracing::span_attribute;
+    use openshell_core::endpoint_status::EndpointStatusCommand;
+    use openshell_core::proto::{StaticCredentialBinding, StaticCredentialEndpointBinding};
+
+    const SECRET: &str = "inert-static-value";
+    const SIGNED: &str = "?GoogleAccessId=sa&Expires=1&Signature=s";
+    for (protocol, skip, query) in [
+        ("rest", true, SIGNED),
+        ("mcp", true, SIGNED),
+        ("rest", false, SIGNED),
+        ("rest", true, "?alt=media"),
+    ] {
+        let case = format!("{protocol} skip={skip} {query}");
+        let grants = [("/native", "native", "aud-native")];
+        let mut fixture = if protocol == "mcp" {
+            native_protocol_fixture(protocol, false)
+        } else {
+            Fixture::new(&[route("native", "/native")], &grants, 1)
+        };
+        let mut dynamic = credentials(&grants);
+        for credential in dynamic.values_mut() {
+            credential.skip_token_on_signed_urls = skip;
+        }
+        fixture
+            .state
+            .install_bound_environment(
+                2,
+                HashMap::from([("API_TOKEN".into(), SECRET.into())]),
+                HashMap::new(),
+                dynamic,
+                HashMap::from([(
+                    "API_TOKEN".into(),
+                    StaticCredentialBinding {
+                        endpoints: vec![StaticCredentialEndpointBinding {
+                            host: HOST.into(),
+                            port: PORT.into(),
+                            path: "/native".into(),
+                        }],
+                        credential_identity: "static:API_TOKEN".into(),
+                        workload_credential_handle: String::new(),
+                    },
+                )]),
+                Vec::new(),
+            )
+            .expect("install the static credential and the grant");
+        let placeholder = fixture.state.snapshot().child_env["API_TOKEN"].clone();
+        let mut receiver = observe_status(&mut fixture, protocol, true, 2).await;
+
+        let target = format!("/native{query}");
+        let request = if protocol == "mcp" {
+            let body = native_protocol_body(protocol, "echo");
+            String::from_utf8(body_request(&target, &body).raw_header).unwrap()
+        } else {
+            format!("GET {target} HTTP/1.1\r\nHost: {HOST}:{PORT}\r\nContent-Length: 0\r\n\r\n")
+        }
+        .replacen(
+            "\r\n\r\n",
+            &format!(
+                "\r\nMCP-Protocol-Version: 2025-11-25\r\nAuthorization: Bearer {placeholder}\r\n\r\n"
+            ),
+            1,
+        );
+        let mut capture = Capture::default();
+        let evidence = capture_request_spans(true, async {
+            let mut connection = fixture.connect();
+            timeout(WAIT, connection.app.write_all(request.as_bytes()))
+                .await
+                .expect("client request write completes")
+                .expect("client request write");
+            let response = connection.response().await;
+            capture = connection.finish().await;
+            response
+        })
+        .await;
+        let mut commands = Vec::new();
+        while let Ok(command) = receiver.try_recv() {
+            commands.push(command);
+        }
+
+        for forwarded in &capture.requests {
+            assert!(
+                !forwarded.contains(SECRET),
+                "{case}: the static credential reached the upstream: {forwarded}"
+            );
+        }
+        if !skip || query != SIGNED {
+            assert!(evidence.output.starts_with("HTTP/1.1 204"), "{case}");
+            assert_eq!(capture.requests.len(), 1, "{case}");
+            assert_authorization(&capture.requests[0], "aud-native");
+            fixture
+                .resolver
+                .assert_calls(&[(&fixture.grant_key("/native", "native"), "aud-native")]);
+            // Proves that this fixture reports grant outcomes.
+            assert!(
+                matches!(
+                    commands[..],
+                    [EndpointStatusCommand::ObserveTokenGrant { result: Ok(_), .. }]
+                ),
+                "{case}: {commands:?}"
+            );
+            continue;
+        }
+        let request_id = tests::grant_refusal_request_id(&evidence.output);
+        assert_eq!(capture.bytes_seen, 0, "{case}");
+        fixture.resolver.assert_calls(&[]);
+        assert!(commands.is_empty(), "{case}: {commands:?}");
+        let stage = evidence
+            .spans
+            .iter()
+            .find(|span| span.name == "openshell.credential.prepare")
+            .expect("credential preparation stage");
+        assert_eq!(
+            span_attribute(stage, "openshell.request.failure_reason").as_deref(),
+            Some("credential_resolution_refused"),
+            "{case}"
+        );
+        let denied: Vec<_> = evidence
+            .events
+            .iter()
+            .filter(|event| event["action"] == "Denied")
+            .collect();
+        assert_eq!(denied.len(), 1, "{case}: {:?}", evidence.events);
+        assert_eq!(denied[0]["unmapped"]["request_id"], request_id.as_str());
+        let message = denied[0]["message"].as_str().unwrap();
+        assert!(message.contains("credential placeholder"), "{message}");
+        assert!(!message.contains("Token grant failed"), "{message}");
+        for output in [
+            format!("{:?}", evidence.events),
+            format!("{:?}", evidence.spans),
+            evidence.output,
+        ] {
+            assert!(!output.contains(&placeholder), "{case}");
+            assert!(!output.contains(SECRET), "{case}");
         }
     }
 }

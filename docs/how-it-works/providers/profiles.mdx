@@ -882,7 +882,7 @@ endpoints:
     skip_token_on_signed_urls: true
 ```
 
-A request counts as signed when its query has a value for all of `X-Goog-Algorithm`, `X-Goog-Credential` and `X-Goog-Signature` (V4), or all of `GoogleAccessId`, `Expires` and `Signature` (V2). Other requests to the endpoint still receive the token. OpenShell does not verify the signature, and policy decisions do not change. The default is `false`. Sandbox policies do not accept this field.
+A request counts as signed when its query has a value for all of `X-Goog-Algorithm`, `X-Goog-Credential` and `X-Goog-Signature` (V4), or all of `GoogleAccessId`, `Expires` and `Signature` (V2). Other requests to the endpoint still receive the token. OpenShell does not verify the signature, and policy decisions do not change. OpenShell refuses a request if the header of the skipped token contains a credential placeholder. The default is `false`. Sandbox policies do not accept this field.
 
 `token_grant_owner` is internal metadata identifying the policy endpoint authorized to grant a credential. The gateway derives it from the provider record and profile policy, or from the active global policy. The supervisor requires that authority to admit the request before acquiring the token. User-authored owner values are ignored.
 
